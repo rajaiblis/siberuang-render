@@ -1,0 +1,92 @@
+name: render-siberuang
+on:
+  workflow_dispatch:
+    inputs:
+      max_chunks:
+        description: "0 = semua chunk (render penuh), >0 = test sejumlah chunk"
+        default: "0"
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          unzip -q package.zip
+          python3 - <<'PY'
+          import json, os
+          sl=json.load(open("project/shotlist.json"))
+          chunks=[]; total=0
+          for si,sh in enumerate(sl["shots"]):
+              n=max(1,round(sh["dur"]*sl.get("anim_fps",10))); total+=n
+              for f in range(0,n,32):
+                  chunks.append({"shot":si,"from":f,"to":min(n,f+32)})
+          mx=int("${{ inputs.max_chunks }}")
+          if mx>0: chunks=chunks[:mx]
+          print(len(chunks),"chunk,",total,"frame total")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as fh:
+              fh.write("matrix="+json.dumps({"include":chunks})+"\n")
+              fh.write(f"total={total}\n")
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: bpy-4.2.0-py311
+      - run: pip install bpy==4.2.0
+      - run: unzip -q package.zip
+      - run: >-
+          python scripts/render3d.py project/shotlist.json --env env
+          --out frames --shot ${{ matrix.shot }}
+          --from ${{ matrix.from }} --to ${{ matrix.to }}
+      - run: ls frames | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.shot }}-${{ matrix.from }}
+          path: frames/
+          retention-days: 3
+  stitch:
+    needs: [plan, render]
+    if: ${{ inputs.max_chunks == '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: frames-all
+          merge-multiple: true
+      - run: |
+          ls frames-all | wc -l
+          test "$(ls frames-all | wc -l)" = "${{ needs.plan.outputs.total }}"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - run: pip install pillow
+      - run: unzip -q package.zip
+      - run: >-
+          python3 scripts/compose.py project/shotlist.json project/words.json
+          --frames frames-all --audio project/vo.mp3 --music project/musik.mp3
+          --out sang-terpilih-siberuang.mp4
+      - run: >-
+          ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate
+          -show_entries format=duration,size -of default=noprint_wrappers=1
+          sang-terpilih-siberuang.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-final
+          path: sang-terpilih-siberuang.mp4
+          retention-days: 7
